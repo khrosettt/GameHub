@@ -3,81 +3,73 @@ package com.meu.gamehub
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.drawable.Drawable
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
-import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
+import android.widget.Button
 import android.widget.EditText
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.Switch
 import android.widget.TextView
-import android.widget.Toast
-import kotlin.concurrent.thread
 import rikka.shizuku.Shizuku
-
-data class AppItem(val label: String, val pkg: String, val icon: Drawable)
 
 class MainActivity : Activity() {
 
     private var all: List<AppItem> = emptyList()
     private var shown: List<AppItem> = emptyList()
-    private lateinit var floatSwitch: Switch
     private lateinit var adapter: BaseAdapter
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val pad = (16 * resources.displayMetrics.density).toInt()
-
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad * 2, pad, pad)
         }
-        floatSwitch = Switch(this).apply {
-            text = "Abrir em janela flutuante"
-            isChecked = true
+        val btnOn = Button(this).apply {
+            text = "Ligar bolha flutuante"
+            setOnClickListener { startBubble() }
         }
+        val btnOff = Button(this).apply {
+            text = "Desligar bolha"
+            setOnClickListener { stopService(Intent(this@MainActivity, OverlayService::class.java)) }
+        }
+        val floatSwitch = Switch(this).apply { text = "Abrir em janela flutuante"; isChecked = true }
+        val hint = TextView(this).apply { text = "Toque: abrir • Segure: favoritar ★ (a bolha mostra só os favoritos)" }
         val search = EditText(this).apply { hint = "Buscar app..." }
         val list = ListView(this)
-        root.addView(floatSwitch)
-        root.addView(search)
-        root.addView(list)
+        root.addView(btnOn); root.addView(btnOff); root.addView(floatSwitch)
+        root.addView(hint); root.addView(search); root.addView(list)
         setContentView(root)
 
-        all = loadApps()
+        all = Hub.loadApps(this)
         shown = all
         adapter = object : BaseAdapter() {
             override fun getCount() = shown.size
             override fun getItem(i: Int) = shown[i]
             override fun getItemId(i: Int) = i.toLong()
-            override fun getView(i: Int, v: View?, p: ViewGroup?): View {
-                val item = shown[i]
-                val row = LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(0, pad / 2, 0, pad / 2)
-                }
-                val size = (44 * resources.displayMetrics.density).toInt()
-                row.addView(ImageView(this@MainActivity).apply {
-                    setImageDrawable(item.icon)
-                    layoutParams = LinearLayout.LayoutParams(size, size)
-                })
-                row.addView(TextView(this@MainActivity).apply {
-                    text = item.label
-                    textSize = 17f
-                    setPadding(pad, 0, 0, 0)
-                })
-                return row
-            }
+            override fun getView(i: Int, v: View?, p: ViewGroup?) =
+                Hub.row(this@MainActivity, shown[i], Hub.favs(this@MainActivity).contains(shown[i].pkg))
         }
         list.adapter = adapter
-        list.setOnItemClickListener { _, _, i, _ -> launch(shown[i].pkg, floatSwitch.isChecked) }
-
+        list.setOnItemClickListener { _, _, i, _ ->
+            val pkg = shown[i].pkg
+            if (floatSwitch.isChecked) Hub.launchFloating(this, pkg)
+            else packageManager.getLaunchIntentForPackage(pkg)?.let { startActivity(it) }
+        }
+        list.setOnItemLongClickListener { _, _, i, _ ->
+            val on = Hub.toggleFav(this, shown[i].pkg)
+            adapter.notifyDataSetChanged()
+            Hub.toast(this, if (on) "Favoritado" else "Removido dos favoritos")
+            true
+        }
         search.addTextChangedListener(object : TextWatcher {
             override fun afterTextChanged(s: Editable?) {
                 val q = s.toString().trim()
@@ -89,54 +81,18 @@ class MainActivity : Activity() {
         })
     }
 
-    private fun loadApps(): List<AppItem> {
-        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        return packageManager.queryIntentActivities(intent, 0)
-            .map { AppItem(it.loadLabel(packageManager).toString(), it.activityInfo.packageName, it.loadIcon(packageManager)) }
-            .filter { it.pkg != packageName }
-            .sortedBy { it.label.lowercase() }
-    }
-
-    private fun launch(pkg: String, floating: Boolean) {
-        val intent = packageManager.getLaunchIntentForPackage(pkg)
-        if (intent == null) {
-            toast("Não consegui abrir esse app")
-            return
-        }
-        if (!floating) {
-            startActivity(intent)
+    private fun startBubble() {
+        if (!Settings.canDrawOverlays(this)) {
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            Hub.toast(this, "Permita 'Sobrepor a outros apps' e volte aqui")
             return
         }
         try {
-            if (!Shizuku.pingBinder()) {
-                toast("Abra o app Shizuku e inicie ele primeiro")
-                return
-            }
-            if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+            if (Shizuku.pingBinder() && Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
                 Shizuku.requestPermission(1)
-                toast("Autorize o GameHub no Shizuku e toque no app de novo")
-                return
             }
-            val comp = intent.component!!.flattenToShortString()
-            thread {
-                val out = try { shizukuExec("am start --windowingMode 5 -n $comp") } catch (e: Throwable) { "Erro: ${e.message}" }
-                runOnUiThread { if (out.contains("Error", true) || out.contains("Erro")) toast(out.take(200)) }
-            }
-        } catch (e: Throwable) {
-            toast("Erro: ${e.message}")
-        }
+        } catch (e: Throwable) {}
+        if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 2)
+        startForegroundService(Intent(this, OverlayService::class.java))
     }
-
-    private fun shizukuExec(cmd: String): String {
-        val m = Shizuku::class.java.getDeclaredMethod(
-            "newProcess", Array<String>::class.java, Array<String>::class.java, String::class.java
-        )
-        m.isAccessible = true
-        val p = m.invoke(null, arrayOf("sh", "-c", cmd), null, null) as Process
-        val out = p.inputStream.bufferedReader().readText() + p.errorStream.bufferedReader().readText()
-        p.waitFor()
-        return out
-    }
-
-    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
 }
