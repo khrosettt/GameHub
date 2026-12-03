@@ -1,9 +1,8 @@
 package com.meu.gamehub
 
 import android.app.Activity
-import android.app.ActivityOptions
 import android.content.Intent
-import android.graphics.Rect
+import android.content.pm.PackageManager
 import android.graphics.drawable.Drawable
 import android.os.Bundle
 import android.text.Editable
@@ -19,6 +18,8 @@ import android.widget.ListView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import kotlin.concurrent.thread
+import rikka.shizuku.Shizuku
 
 data class AppItem(val label: String, val pkg: String, val icon: Drawable)
 
@@ -99,32 +100,43 @@ class MainActivity : Activity() {
     private fun launch(pkg: String, floating: Boolean) {
         val intent = packageManager.getLaunchIntentForPackage(pkg)
         if (intent == null) {
-            Toast.makeText(this, "Não consegui abrir esse app", Toast.LENGTH_SHORT).show()
+            toast("Não consegui abrir esse app")
             return
         }
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+        if (!floating) {
+            startActivity(intent)
+            return
+        }
         try {
-            if (floating) {
-                val dm = resources.displayMetrics
-                val w = (dm.widthPixels * 0.85).toInt()
-                val h = (dm.heightPixels * 0.5).toInt()
-                val left = (dm.widthPixels - w) / 2
-                val top = (dm.heightPixels * 0.1).toInt()
-                val opts = ActivityOptions.makeBasic()
-                opts.setLaunchBounds(Rect(left, top, left + w, top + h))
-                try {
-                    ActivityOptions::class.java
-                        .getMethod("setLaunchWindowingMode", Int::class.javaPrimitiveType)
-                        .invoke(opts, 5) // 5 = modo janela livre (freeform)
-                } catch (e: Throwable) {
-                    Toast.makeText(this, "Modo janela livre indisponível: ${e.javaClass.simpleName}", Toast.LENGTH_LONG).show()
-                }
-                startActivity(intent, opts.toBundle())
-            } else {
-                startActivity(intent)
+            if (!Shizuku.pingBinder()) {
+                toast("Abra o app Shizuku e inicie ele primeiro")
+                return
             }
-        } catch (e: Exception) {
-            Toast.makeText(this, "Erro: ${e.message}", Toast.LENGTH_LONG).show()
+            if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                Shizuku.requestPermission(1)
+                toast("Autorize o GameHub no Shizuku e toque no app de novo")
+                return
+            }
+            val comp = intent.component!!.flattenToShortString()
+            thread {
+                val out = try { shizukuExec("am start --windowingMode 5 -n $comp") } catch (e: Throwable) { "Erro: ${e.message}" }
+                runOnUiThread { if (out.contains("Error", true) || out.contains("Erro")) toast(out.take(200)) }
+            }
+        } catch (e: Throwable) {
+            toast("Erro: ${e.message}")
         }
     }
+
+    private fun shizukuExec(cmd: String): String {
+        val m = Shizuku::class.java.getDeclaredMethod(
+            "newProcess", Array<String>::class.java, Array<String>::class.java, String::class.java
+        )
+        m.isAccessible = true
+        val p = m.invoke(null, arrayOf("sh", "-c", cmd), null, null) as Process
+        val out = p.inputStream.bufferedReader().readText() + p.errorStream.bufferedReader().readText()
+        p.waitFor()
+        return out
+    }
+
+    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
 }
